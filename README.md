@@ -3,6 +3,12 @@
 
 Executor: Potassium
 
-# Demo
+# script
+
+```
+loadstring(game:HttpGet("https://raw.githubusercontent.com/akikohatsune/1x4utility/refs/heads/main/1x4utility.luau"))()
+```
+
+# demo
 
 https://github.com/user-attachments/assets/e138be2a-04bd-4336-9c1a-0693d0c5cd6a
