@@ -1,6 +1,8 @@
 # 1x4utility
 1x4utility source code - A Forsaken utility for 1x1x1x1 featuring customizable spin controls, smooth rotation, random jitter, skill-based automation, aim steering, and survivor targeting.
 
+Executor: Potassium
+
 # Demo
 
 https://github.com/user-attachments/assets/e138be2a-04bd-4336-9c1a-0693d0c5cd6a
