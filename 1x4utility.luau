@@ -4,6 +4,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -15,9 +17,13 @@ if type(genv.__spin1x4Cleanup) == "function" then
 	pcall(genv.__spin1x4Cleanup)
 end
 
-local CONFIG_FOLDER = "1x4utility_VoidUI"
-local CONFIG_EXT = "cfg"
-local AUTOLOAD_FILE = CONFIG_FOLDER .. "/autoload.txt"
+local CONFIG_FOLDER = "1x4utility_CrimUI/"
+local EXPORT_FOLDER = CONFIG_FOLDER .. "exports/"
+local CONFIG_EXT = "txt"
+local AUTOLOAD_FILE = CONFIG_FOLDER .. "autoload.txt"
+local DEFAULT_OFFSET_URL = "https://raw.githubusercontent.com/akikohatsune/1x4utility/refs/heads/main/defaultoffset.json"
+local BG_IMAGE_URL = "https://raw.githubusercontent.com/akikohatsune/1x4utility/refs/heads/main/flan.png"
+local BG_IMAGE_FILE = CONFIG_FOLDER .. "flan.png"
 
 local Config = {
 	enabled = true,
@@ -34,8 +40,8 @@ local Config = {
 	spinMode = "Smooth Spin",
 	manualKey = Enum.KeyCode.X,
 	Skills = {
-		Q = { duration = 1.35, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
-		E = { duration = 0.60, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+		Q = { duration = 1.50, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+		E = { duration = 0.75, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
 		R = { duration = 1.00, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
 		T = { duration = 1.50, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
 		Manual = { delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
@@ -45,7 +51,14 @@ local Config = {
 local Connections = {}
 local AnimConnections = {}
 local Unloaded = false
-local VoidUI = nil
+local CrimWindow = nil
+local CrimGui = nil
+local SkillDurationSliders = {}
+local UIControls = {
+	Toggles = {},
+	Dropdowns = {},
+	Sliders = {},
+}
 local manualSpinning = false
 local manualSpinStart = 0
 local manualSpinUntil = math.huge
@@ -113,6 +126,194 @@ local function loadAll1x4SkillAnimations()
 end
 loadAll1x4SkillAnimations()
 
+local function extractWindupSeconds(text)
+	if type(text) ~= "string" then
+		return nil
+	end
+	local val = text:match("[Ww]indup%s*:%s*(%d+%.?%d*)%s*s")
+		or text:match("[Ww]indup%s+of%s+(%d+%.?%d*)%s*s")
+		or text:match("(%d+%.?%d*)%s*s%s+[Ww]indup")
+	return tonumber(val)
+end
+
+local function readGame1x4Windups()
+	local result = {
+		ok = false,
+		Slash = nil,
+		Q = nil,
+		E = nil,
+		R = nil,
+		T = nil,
+		err = nil,
+	}
+
+	local okRead, errMsg = pcall(function()
+		local assets = ReplicatedStorage:FindFirstChild("Assets")
+		local killers = assets and assets:FindFirstChild("Killers")
+		local k1x4 = killers and killers:FindFirstChild("1x1x1x1")
+		local cfgMod = k1x4 and k1x4:FindFirstChild("Config")
+		if not cfgMod or not cfgMod:IsA("ModuleScript") then
+			error("1x1x1x1 Config not found")
+		end
+
+		local cfg = require(cfgMod)
+		if type(cfg) ~= "table" then
+			error("Invalid Config table")
+		end
+
+		if type(cfg.SlashWindup) == "number" then
+			result.Slash = cfg.SlashWindup
+		end
+
+		if type(cfg.Information) == "table" then
+			for _, entry in ipairs(cfg.Information) do
+				if type(entry) == "table" and type(entry.Header) == "string" then
+					local header = entry.Header:upper()
+					local parsed = extractWindupSeconds(entry.Text)
+					if header:find("SLASH") and not result.Slash then
+						result.Slash = parsed
+					elseif header:find("MASS INFECTION") then
+						result.Q = parsed
+					elseif header:find("ENTANGLEMENT") then
+						result.E = parsed
+					elseif header:find("UNSTABLE EYE") then
+						result.R = parsed
+					elseif header:find("REJUVENATE") then
+						result.T = parsed
+					end
+				end
+			end
+		end
+
+		result.ok = true
+	end)
+
+	if not okRead then
+		result.err = tostring(errMsg)
+	end
+	return result
+end
+
+local function serializeConfigTable()
+	local skillsCopy = {}
+	for k, v in pairs(Config.Skills) do
+		skillsCopy[k] = {
+			duration = v.duration,
+			delayMs = v.delayMs,
+			speed = v.speed,
+			snapHold = v.snapHold,
+			snapRange = v.snapRange,
+		}
+	end
+	return {
+		enabled = Config.enabled,
+		only1x4 = Config.only1x4,
+		onlySpinXDuringSkill = Config.onlySpinXDuringSkill,
+		autoStopManualSpin = Config.autoStopManualSpin,
+		aimSnapOnEnd = Config.aimSnapOnEnd,
+		steerDuringQE = Config.steerDuringQE,
+		autoSpinQ = Config.autoSpinQ,
+		autoSpinE = Config.autoSpinE,
+		autoSpinR = Config.autoSpinR,
+		autoSpinT = Config.autoSpinT,
+		snapMode = Config.snapMode,
+		spinMode = Config.spinMode,
+		manualKey = typeof(Config.manualKey) == "EnumItem" and Config.manualKey.Name or "X",
+		Skills = skillsCopy,
+	}
+end
+
+local function applyImportedConfig(data)
+	if type(data) ~= "table" then
+		return false
+	end
+	local boolKeys = {
+		"enabled",
+		"only1x4",
+		"onlySpinXDuringSkill",
+		"autoStopManualSpin",
+		"aimSnapOnEnd",
+		"steerDuringQE",
+		"autoSpinQ",
+		"autoSpinE",
+		"autoSpinR",
+		"autoSpinT",
+	}
+	for _, k in ipairs(boolKeys) do
+		if type(data[k]) == "boolean" then
+			Config[k] = data[k]
+		end
+	end
+	if type(data.snapMode) == "string" then
+		Config.snapMode = data.snapMode
+	end
+	if type(data.spinMode) == "string" then
+		Config.spinMode = data.spinMode
+	end
+	if type(data.manualKey) == "string" then
+		local kc = Enum.KeyCode[data.manualKey]
+		if kc then
+			Config.manualKey = kc
+		end
+	end
+	if type(data.Skills) == "table" then
+		for code, skillData in pairs(data.Skills) do
+			if Config.Skills[code] and type(skillData) == "table" then
+				for field, val in pairs(skillData) do
+					if type(val) == "number" then
+						Config.Skills[code][field] = val
+					end
+				end
+			end
+		end
+	end
+	return true
+end
+
+local function applyBackgroundImage(gui)
+	if not gui then
+		return
+	end
+	local getAsset = getcustomasset or getsynasset
+	if not getAsset then
+		return
+	end
+	task.spawn(function()
+		if isfolder and makefolder and not isfolder(CONFIG_FOLDER) then
+			pcall(makefolder, CONFIG_FOLDER)
+		end
+		if (not isfile or not isfile(BG_IMAGE_FILE)) and writefile then
+			local okImg, bytes = pcall(function()
+				return game:HttpGet(BG_IMAGE_URL)
+			end)
+			if okImg and type(bytes) == "string" and #bytes > 0 then
+				pcall(writefile, BG_IMAGE_FILE, bytes)
+			end
+		end
+		if isfile and isfile(BG_IMAGE_FILE) then
+			local okAsset, assetId = pcall(getAsset, BG_IMAGE_FILE)
+			if okAsset and assetId and gui.Parent then
+				local mainFrame = gui:FindFirstChild("Main")
+				if mainFrame and (mainFrame:IsA("ImageButton") or mainFrame:IsA("ImageLabel")) then
+					mainFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+					mainFrame.Image = assetId
+					mainFrame.ScaleType = Enum.ScaleType.Crop
+					mainFrame.ImageColor3 = Color3.fromRGB(150, 150, 165)
+					mainFrame.ImageTransparency = 0.75
+
+					for _, d in ipairs(mainFrame:GetDescendants()) do
+						if d:IsA("Frame") and (d.Name == "Border" or d.Name == "Container") then
+							if d.BackgroundTransparency < 0.35 then
+								d.BackgroundTransparency = 0.35
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+end
+
 local function cleanup()
 	if Unloaded then
 		return
@@ -147,12 +348,13 @@ local function cleanup()
 	end
 	table.clear(Connections)
 
-	if VoidUI and type(VoidUI.Unload) == "function" then
+	if CrimGui then
 		pcall(function()
-			VoidUI:Unload()
+			CrimGui:Destroy()
 		end)
 	end
-	VoidUI = nil
+	CrimGui = nil
+	CrimWindow = nil
 
 	if genv.__spin1x4Cleanup == cleanup then
 		genv.__spin1x4Cleanup = nil
@@ -428,20 +630,22 @@ end
 
 local function getSavedConfigs()
 	local list = {}
-	local placeFolder = string.format("%s//%s", CONFIG_FOLDER, tostring(game.PlaceId))
-	if isfolder and isfolder(placeFolder) and listfiles then
-		local okFiles, files = pcall(listfiles, placeFolder)
+	if isfolder and isfolder(CONFIG_FOLDER) and listfiles then
+		local okFiles, files = pcall(listfiles, CONFIG_FOLDER)
 		if okFiles and type(files) == "table" then
 			local pattern = "%." .. CONFIG_EXT .. "$"
 			for _, path in ipairs(files) do
 				local fname = tostring(path):match("([^/\\]+)$")
-				if fname and fname:match(pattern) then
+				if fname and fname ~= "autoload.txt" and fname:match(pattern) then
 					table.insert(list, (fname:gsub(pattern, "")))
 				end
 			end
 		end
 	end
 	table.sort(list)
+	if #list == 0 then
+		table.insert(list, "None")
+	end
 	return list
 end
 
@@ -473,8 +677,8 @@ local function setRememberedAutoLoad(name)
 	end
 end
 
-local ok, lib = pcall(function()
-	return loadstring(game:HttpGet("https://raw.githubusercontent.com/raphaelmaboi/ui-libraries/refs/heads/main/VoidUi/source.lua"))()
+local ok, library = pcall(function()
+	return loadstring(game:HttpGet("https://raw.githubusercontent.com/ImInsane-1337/Roblox-UI/main/Criminality%20Lib/Criminality%20Lib%20Source.lua"))()
 end)
 
 if isSuperseded() then
@@ -482,380 +686,495 @@ if isSuperseded() then
 	return
 end
 
-if not ok or not lib then
-	warn("[1x4utility] Failed to load Void UI")
+if not ok or not library then
+	warn("[1x4utility] Failed to load Criminality Lib")
 	cleanup()
 	return
 end
-VoidUI = lib
 
-local Window = VoidUI:Load({
-	name = "1x4utility",
-	sizex = 540,
-	sizey = 440,
-	theme = "Default",
-	folder = CONFIG_FOLDER,
-	extension = CONFIG_EXT,
-})
+local existingGuis = {}
+for _, child in ipairs(CoreGui:GetChildren()) do
+	existingGuis[child] = true
+end
 
-pcall(function()
-	VoidUI.open = true
-	if VoidUI.holder then
-		VoidUI.holder.Visible = true
+local prevInputConns = {}
+if getconnections then
+	pcall(function()
+		for _, c in ipairs(getconnections(UserInputService.InputBegan)) do
+			prevInputConns[c] = true
+		end
+	end)
+end
+
+local Window = library.new("1x4utility", CONFIG_FOLDER)
+CrimWindow = Window
+
+if getconnections then
+	pcall(function()
+		for _, c in ipairs(getconnections(UserInputService.InputBegan)) do
+			if not prevInputConns[c] then
+				c:Disable()
+			end
+		end
+	end)
+end
+
+for _, child in ipairs(CoreGui:GetChildren()) do
+	if not existingGuis[child] and child:IsA("ScreenGui") then
+		CrimGui = child
+		break
+	end
+end
+
+if CrimGui then
+	local fakeCursor = CrimGui:FindFirstChild("Cursor")
+	if fakeCursor and fakeCursor:IsA("GuiObject") then
+		fakeCursor.Visible = false
+	end
+end
+
+local function createDisplayButton(sector, initialText, onClick)
+	local btnInst = nil
+	local existingBtns = {}
+	if CrimGui then
+		for _, d in ipairs(CrimGui:GetDescendants()) do
+			if d:IsA("TextButton") then
+				existingBtns[d] = true
+			end
+		end
+	end
+	sector.element("Button", initialText, nil, function()
+		if onClick then
+			onClick()
+		end
+	end)
+	if CrimGui then
+		for _, d in ipairs(CrimGui:GetDescendants()) do
+			if d:IsA("TextButton") and not existingBtns[d] and d.Text == initialText then
+				btnInst = d
+				break
+			end
+		end
+	end
+	return {
+		Set = function(_, newText)
+			if btnInst and btnInst.Parent then
+				btnInst.Text = tostring(newText)
+			end
+		end,
+	}
+end
+
+local function createEditableSlider(sector, labelText, minVal, maxVal, defVal, callback)
+	local existingSliders = {}
+	if CrimGui then
+		for _, d in ipairs(CrimGui:GetDescendants()) do
+			if d:IsA("Frame") and d.Name == "Slider" then
+				existingSliders[d] = true
+			end
+		end
+	end
+
+	local elem = sector.element("Slider", labelText, {
+		default = { min = minVal, max = maxVal, default = defVal },
+	}, callback)
+
+	if CrimGui then
+		local sliderFrame = nil
+		for _, d in ipairs(CrimGui:GetDescendants()) do
+			if d:IsA("Frame") and d.Name == "Slider" and not existingSliders[d] then
+				local st = d:FindFirstChild("SliderText")
+				if st and st.Text == labelText then
+					sliderFrame = d
+					break
+				end
+			end
+		end
+
+		if sliderFrame then
+			local sv = sliderFrame:FindFirstChild("SliderValue")
+			if sv and sv:IsA("TextLabel") then
+				sv.Visible = false
+				local box = Instance.new("TextBox")
+				box.Name = "SliderValueInput"
+				box.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+				box.BackgroundTransparency = 0.4
+				box.BorderColor3 = Color3.fromRGB(45, 45, 45)
+				box.BorderSizePixel = 1
+				box.Position = UDim2.new(0, 205, 0, 2)
+				box.Size = UDim2.new(0, 64, 0, 15)
+				box.Font = Enum.Font.Ubuntu
+				box.Text = tostring(sv.Text)
+				box.TextColor3 = Color3.fromRGB(200, 200, 200)
+				box.TextSize = 13
+				box.TextXAlignment = Enum.TextXAlignment.Right
+				box.ClearTextOnFocus = false
+				box.ZIndex = sv.ZIndex + 1
+				box.Parent = sliderFrame
+
+				sv:GetPropertyChangedSignal("Text"):Connect(function()
+					if not box:IsFocused() then
+						box.Text = tostring(sv.Text)
+					end
+				end)
+
+				box.Focused:Connect(function()
+					box.BorderColor3 = Color3.fromRGB(78, 93, 234)
+				end)
+
+				box.FocusLost:Connect(function()
+					box.BorderColor3 = Color3.fromRGB(45, 45, 45)
+					local num = tonumber(box.Text)
+					if num then
+						local clamped = math.clamp(math.floor(num + 0.5), minVal, maxVal)
+						elem:set_value({ Slider = clamped })
+						box.Text = tostring(clamped)
+					else
+						box.Text = tostring(sv.Text)
+					end
+				end)
+			end
+		end
+	end
+
+	return elem
+end
+
+-- Left Sidebar Tabs (3 tabs to avoid crowding the top section bar)
+local MainTab = Window.new_tab("rbxassetid://4483345998")
+local SkillsTab = Window.new_tab("rbxassetid://112065267803856")
+local MiscTab = Window.new_tab("rbxassetid://6031280882")
+
+-- Tab 1: Spin & Manual X
+local SpinSection = MainTab.new_section("Spin & Skill")
+local SpinCtrl = SpinSection.new_sector("Spin Controls", "Left")
+
+UIControls.Toggles.enabled = SpinCtrl.element("Toggle", "Enable Spin Trick", { default = { Toggle = Config.enabled } }, function(v)
+	Config.enabled = v.Toggle
+	if not Config.enabled then
+		manualSpinning = false
+		manualSpinStart = 0
+		manualSpinUntil = math.huge
+		autoSpinStart = 0
+		autoSpinUntil = 0
+		snapHoldUntil = 0
+		table.clear(pendingReleases)
 	end
 end)
 
-local SpinTab = Window:Tab("Spin & Skill")
+UIControls.Toggles.only1x4 = SpinCtrl.element("Toggle", "Only Run on 1x1x1x1", { default = { Toggle = Config.only1x4 } }, function(v)
+	Config.only1x4 = v.Toggle
+	if Config.only1x4 and not isPlaying1x4() then
+		manualSpinning = false
+		manualSpinStart = 0
+		autoSpinStart = 0
+		autoSpinUntil = 0
+		snapHoldUntil = 0
+		table.clear(pendingReleases)
+	end
+end)
 
-local SpinCtrl = SpinTab:Section({
-	name = "Spin Controls",
-	side = "left",
-})
+UIControls.Toggles.steerDuringQE = SpinCtrl.element("Toggle", "Q/E Follow Shift Lock", { default = { Toggle = Config.steerDuringQE } }, function(v)
+	Config.steerDuringQE = v.Toggle
+end)
 
-SpinCtrl:Toggle({
-	name = "Enable Spin Trick",
-	default = Config.enabled,
-	flag = "spinEnabled",
-	callback = function(v)
-		Config.enabled = v
-		if not v then
-			manualSpinning = false
-			manualSpinStart = 0
-			manualSpinUntil = math.huge
-			autoSpinStart = 0
-			autoSpinUntil = 0
-			snapHoldUntil = 0
-			table.clear(pendingReleases)
-		end
-	end,
-})
+UIControls.Toggles.onlySpinXDuringSkill = SpinCtrl.element("Toggle", "Only Spin X During Skill", { default = { Toggle = Config.onlySpinXDuringSkill } }, function(v)
+	Config.onlySpinXDuringSkill = v.Toggle
+end)
 
-SpinCtrl:Toggle({
-	name = "Only Run on 1x1x1x1",
-	default = Config.only1x4,
-	flag = "spinOnly1x4",
-	callback = function(v)
-		Config.only1x4 = v
-		if v and not isPlaying1x4() then
-			manualSpinning = false
-			manualSpinStart = 0
-			autoSpinStart = 0
-			autoSpinUntil = 0
-			snapHoldUntil = 0
-			table.clear(pendingReleases)
-		end
-	end,
-})
+UIControls.Toggles.autoStopManualSpin = SpinCtrl.element("Toggle", "Auto-Stop X on Skill End", { default = { Toggle = Config.autoStopManualSpin } }, function(v)
+	Config.autoStopManualSpin = v.Toggle
+end)
 
-SpinCtrl:Toggle({
-	name = "Q/E Follow Shift Lock",
-	default = Config.steerDuringQE,
-	flag = "spinSteerQE",
-	callback = function(v)
-		Config.steerDuringQE = v
-	end,
-})
+UIControls.Toggles.aimSnapOnEnd = SpinCtrl.element("Toggle", "Aim Snap After Spin", { default = { Toggle = Config.aimSnapOnEnd } }, function(v)
+	Config.aimSnapOnEnd = v.Toggle
+end)
 
-SpinCtrl:Toggle({
-	name = "Only Spin X During Skill",
-	default = Config.onlySpinXDuringSkill,
-	flag = "spinOnlyXDuringSkill",
-	callback = function(v)
-		Config.onlySpinXDuringSkill = v
-	end,
-})
-
-SpinCtrl:Toggle({
-	name = "Auto-Stop X on Skill End",
-	default = Config.autoStopManualSpin,
-	flag = "spinAutoStopX",
-	callback = function(v)
-		Config.autoStopManualSpin = v
-	end,
-})
-
-SpinCtrl:Toggle({
-	name = "Aim Snap After Spin",
-	default = Config.aimSnapOnEnd,
-	flag = "spinAimSnap",
-	callback = function(v)
-		Config.aimSnapOnEnd = v
-	end,
-})
-
-SpinCtrl:Dropdown({
-	name = "Aim Snap Direction",
-	content = {
+local snapDrop = SpinCtrl.element("Dropdown", "Aim Snap Direction", {
+	options = {
 		"Shift Lock",
 		"Auto (Shift Lock / Mouse)",
 		"Mouse Direction",
 		"Nearest Survivor",
 		"Camera Direction",
 	},
-	default = Config.snapMode,
-	flag = "spinSnapMode",
-	callback = function(v)
-		Config.snapMode = v
-	end,
-})
+}, function(v)
+	if v.Dropdown then
+		Config.snapMode = v.Dropdown
+	end
+end)
+pcall(function()
+	snapDrop:set_value({ Dropdown = Config.snapMode }, true)
+end)
+UIControls.Dropdowns.snapMode = snapDrop
 
-SpinCtrl:Dropdown({
-	name = "Spin Mode",
-	content = { "No Spin", "Smooth Spin", "Random Jitter" },
-	default = Config.spinMode,
-	flag = "spinMode",
-	callback = function(v)
-		Config.spinMode = v
-		if v == "No Spin" then
-			manualSpinning = false
-			autoSpinUntil = 0
-		end
-	end,
-})
+local modeDrop = SpinCtrl.element("Dropdown", "Spin Mode", {
+	options = { "No Spin", "Smooth Spin", "Random Jitter" },
+}, function(v)
+	Config.spinMode = v.Dropdown
+	if Config.spinMode == "No Spin" then
+		manualSpinning = false
+		autoSpinUntil = 0
+	end
+end)
+pcall(function()
+	modeDrop:set_value({ Dropdown = Config.spinMode }, true)
+end)
+UIControls.Dropdowns.spinMode = modeDrop
 
-SpinCtrl:Keybind({
-	name = "Hold Manual Spin Key",
-	default = Config.manualKey,
-	flag = "spinManualKey",
-	callback = function(key)
-		if typeof(key) == "EnumItem" then
-			Config.manualKey = key
-		end
-	end,
-})
+local keyDrop = SpinCtrl.element("Dropdown", "Hold Manual Spin Key", {
+	options = { "X", "C", "V", "Z", "F", "G", "B" },
+}, function(v)
+	local kc = Enum.KeyCode[tostring(v.Dropdown)]
+	if kc then
+		Config.manualKey = kc
+	end
+end)
+pcall(function()
+	keyDrop:set_value({ Dropdown = Config.manualKey.Name }, true)
+end)
+UIControls.Dropdowns.manualKey = keyDrop
 
-local AutoSkill = SpinTab:Section({
-	name = "Auto Spin Per Skill",
-	side = "right",
-})
+local AutoSkill = SpinSection.new_sector("Auto Spin Per Skill", "Right")
 
-AutoSkill:Toggle({
-	name = "Auto Spin Q (Mass Inf.)",
-	default = Config.autoSpinQ,
-	flag = "spinAutoQ",
-	callback = function(v)
-		Config.autoSpinQ = v
-	end,
-})
+UIControls.Toggles.autoSpinQ = AutoSkill.element("Toggle", "Auto Spin Q (Mass Inf.)", { default = { Toggle = Config.autoSpinQ } }, function(v)
+	Config.autoSpinQ = v.Toggle
+end)
 
-AutoSkill:Toggle({
-	name = "Auto Spin E (Entangle)",
-	default = Config.autoSpinE,
-	flag = "spinAutoE",
-	callback = function(v)
-		Config.autoSpinE = v
-	end,
-})
+UIControls.Toggles.autoSpinE = AutoSkill.element("Toggle", "Auto Spin E (Entangle)", { default = { Toggle = Config.autoSpinE } }, function(v)
+	Config.autoSpinE = v.Toggle
+end)
 
-AutoSkill:Toggle({
-	name = "Auto Spin R (Unstable Eye)",
-	default = Config.autoSpinR,
-	flag = "spinAutoR",
-	callback = function(v)
-		Config.autoSpinR = v
-	end,
-})
+UIControls.Toggles.autoSpinR = AutoSkill.element("Toggle", "Auto Spin R (Unstable Eye)", { default = { Toggle = Config.autoSpinR } }, function(v)
+	Config.autoSpinR = v.Toggle
+end)
 
-AutoSkill:Toggle({
-	name = "Auto Spin T (Rejuvenate)",
-	default = Config.autoSpinT,
-	flag = "spinAutoT",
-	callback = function(v)
-		Config.autoSpinT = v
-	end,
-})
+UIControls.Toggles.autoSpinT = AutoSkill.element("Toggle", "Auto Spin T (Rejuvenate)", { default = { Toggle = Config.autoSpinT } }, function(v)
+	Config.autoSpinT = v.Toggle
+end)
 
-AutoSkill:Label("Toggle Menu: [RightShift]")
+AutoSkill.element("Button", "Menu Key: [RightShift]", nil, function() end)
 
-AutoSkill:Button({
-	name = "Unload Menu",
-	callback = function()
-		cleanup()
-	end,
-})
+AutoSkill.element("Button", "Unload Menu", nil, function()
+	cleanup()
+end)
 
-local function buildSkillTab(tabTitle, skillCode, fullName)
+local ManualSection = MainTab.new_section("Manual X")
+local manLeft = ManualSection.new_sector("Manual Spin Timing", "Left")
+
+UIControls.Sliders.Manual = {}
+UIControls.Sliders.Manual.delayMs = createEditableSlider(manLeft, "X Start Delay (ms)", 0, 1000, Config.Skills.Manual.delayMs, function(v)
+	Config.Skills.Manual.delayMs = v.Slider
+end)
+
+local manRight = ManualSection.new_sector("Manual X Speed & Snap", "Right")
+
+UIControls.Sliders.Manual.speed = createEditableSlider(manRight, "X Spin Speed (deg)", 1, 120, Config.Skills.Manual.speed, function(v)
+	Config.Skills.Manual.speed = v.Slider
+end)
+
+UIControls.Sliders.Manual.snapHold = createEditableSlider(manRight, "X Snap Hold (ms)", 50, 800, math.floor(Config.Skills.Manual.snapHold * 1000 + 0.5), function(v)
+	Config.Skills.Manual.snapHold = v.Slider / 1000
+end)
+
+UIControls.Sliders.Manual.snapRange = createEditableSlider(manRight, "X Snap Range (studs)", 20, 200, Config.Skills.Manual.snapRange, function(v)
+	Config.Skills.Manual.snapRange = v.Slider
+end)
+
+-- Tab 2: Skills (Q / E / R / T)
+local function buildSkillSection(tabTitle, skillCode, fullName)
 	local cfg = Config.Skills[skillCode]
-	local tab = Window:Tab(tabTitle)
+	local sec = SkillsTab.new_section(tabTitle)
+	UIControls.Sliders[skillCode] = {}
 
-	local left = tab:Section({
-		name = fullName .. " Timing",
-		side = "left",
-	})
+	local left = sec.new_sector(fullName .. " Timing", "Left")
 
-	left:Slider({
-		name = skillCode .. " Wind-up Duration",
-		min = 0.2,
-		max = 2.5,
-		float = 0.05,
-		default = cfg.duration,
-		text = "[value]s",
-		flag = "dur_" .. skillCode,
-		callback = function(v)
-			cfg.duration = v
-		end,
-	})
+	SkillDurationSliders[skillCode] = createEditableSlider(left, skillCode .. " Wind-up (ms)", 200, 2500, math.floor(cfg.duration * 1000 + 0.5), function(v)
+		cfg.duration = v.Slider / 1000
+	end)
+	UIControls.Sliders[skillCode].duration = SkillDurationSliders[skillCode]
 
-	left:Slider({
-		name = skillCode .. " Start Delay",
-		min = 0,
-		max = 1500,
-		float = 10,
-		default = cfg.delayMs,
-		text = "[value] ms",
-		flag = "delay_" .. skillCode,
-		callback = function(v)
-			cfg.delayMs = v
-		end,
-	})
+	UIControls.Sliders[skillCode].delayMs = createEditableSlider(left, skillCode .. " Start Delay (ms)", 0, 1500, cfg.delayMs, function(v)
+		cfg.delayMs = v.Slider
+	end)
 
-	local right = tab:Section({
-		name = fullName .. " Speed & Snap",
-		side = "right",
-	})
+	local right = sec.new_sector(fullName .. " Speed & Snap", "Right")
 
-	right:Slider({
-		name = skillCode .. " Spin Speed",
-		min = 1,
-		max = 120,
-		float = 1,
-		default = cfg.speed,
-		text = "[value] deg",
-		flag = "speed_" .. skillCode,
-		callback = function(v)
-			cfg.speed = v
-		end,
-	})
+	UIControls.Sliders[skillCode].speed = createEditableSlider(right, skillCode .. " Spin Speed (deg)", 1, 120, cfg.speed, function(v)
+		cfg.speed = v.Slider
+	end)
 
-	right:Slider({
-		name = skillCode .. " Snap Hold Duration",
-		min = 0.05,
-		max = 0.8,
-		float = 0.05,
-		default = cfg.snapHold,
-		text = "[value]s",
-		flag = "hold_" .. skillCode,
-		callback = function(v)
-			cfg.snapHold = v
-		end,
-	})
+	UIControls.Sliders[skillCode].snapHold = createEditableSlider(right, skillCode .. " Snap Hold (ms)", 50, 800, math.floor(cfg.snapHold * 1000 + 0.5), function(v)
+		cfg.snapHold = v.Slider / 1000
+	end)
 
-	right:Slider({
-		name = skillCode .. " Snap Range (Survivor)",
-		min = 20,
-		max = 200,
-		float = 5,
-		default = cfg.snapRange,
-		text = "[value] studs",
-		flag = "range_" .. skillCode,
-		callback = function(v)
-			cfg.snapRange = v
-		end,
-	})
+	UIControls.Sliders[skillCode].snapRange = createEditableSlider(right, skillCode .. " Snap Range (studs)", 20, 200, cfg.snapRange, function(v)
+		cfg.snapRange = v.Slider
+	end)
 end
 
-buildSkillTab("Q", "Q", "Mass Infection")
-buildSkillTab("E", "E", "Entanglement")
-buildSkillTab("R", "R", "Unstable Eye")
-buildSkillTab("T", "T", "Rejuvenate")
+buildSkillSection("Q (Mass Inf.)", "Q", "Mass Infection")
+buildSkillSection("E (Entangle)", "E", "Entanglement")
+buildSkillSection("R (Unstable Eye)", "R", "Unstable Eye")
+buildSkillSection("T (Rejuvenate)", "T", "Rejuvenate")
 
-local ManualTab = Window:Tab("Manual X")
+-- Tab 3: Game Wind-ups & Configs
+local WindupSection = MiscTab.new_section("Game Wind-ups")
+local wuLeft = WindupSection.new_sector("Default Game Wind-ups", "Left")
+local wuRight = WindupSection.new_sector("Script Sync", "Right")
 
-local manLeft = ManualTab:Section({
-	name = "Manual Spin Timing",
-	side = "left",
-})
+local wuSlashLabel = createDisplayButton(wuLeft, "Slash (M1): ...")
+local wuQLabel = createDisplayButton(wuLeft, "Q (Mass Infection): ...")
+local wuELabel = createDisplayButton(wuLeft, "E (Entanglement): ...")
+local wuRLabel = createDisplayButton(wuLeft, "R (Unstable Eye): ...")
+local wuTLabel = createDisplayButton(wuLeft, "T (Rejuvenate): ...")
 
-manLeft:Slider({
-	name = "X Start Delay (No Skill)",
-	min = 0,
-	max = 1000,
-	float = 10,
-	default = Config.Skills.Manual.delayMs,
-	text = "[value] ms",
-	flag = "delay_Manual",
-	callback = function(v)
-		Config.Skills.Manual.delayMs = v
-	end,
-})
+local wuScriptQLabel = createDisplayButton(wuRight, "Script Q: " .. string.format("%.2fs", Config.Skills.Q.duration))
+local wuScriptELabel = createDisplayButton(wuRight, "Script E: " .. string.format("%.2fs", Config.Skills.E.duration))
+local wuStatusLabel = createDisplayButton(wuRight, "Status: Ready")
 
-local manRight = ManualTab:Section({
-	name = "Manual X Speed & Snap",
-	side = "right",
-})
+local lastGameWindups = nil
 
-manRight:Slider({
-	name = "X Spin Speed",
-	min = 1,
-	max = 120,
-	float = 1,
-	default = Config.Skills.Manual.speed,
-	text = "[value] deg",
-	flag = "speed_Manual",
-	callback = function(v)
-		Config.Skills.Manual.speed = v
-	end,
-})
+local function formatWindup(val)
+	if type(val) == "number" then
+		return string.format("%.2fs", val)
+	end
+	return "N/A (Not in Config)"
+end
 
-manRight:Slider({
-	name = "X Snap Hold Duration",
-	min = 0.05,
-	max = 0.8,
-	float = 0.05,
-	default = Config.Skills.Manual.snapHold,
-	text = "[value]s",
-	flag = "hold_Manual",
-	callback = function(v)
-		Config.Skills.Manual.snapHold = v
-	end,
-})
+local function refreshGameWindupLabels()
+	local data = readGame1x4Windups()
+	lastGameWindups = data
+	pcall(function()
+		wuSlashLabel:Set("Slash (M1): " .. formatWindup(data.Slash))
+		wuQLabel:Set("Q (Mass Infection): " .. formatWindup(data.Q))
+		wuELabel:Set("E (Entanglement): " .. formatWindup(data.E))
+		wuRLabel:Set("R (Unstable Eye): " .. formatWindup(data.R))
+		wuTLabel:Set("T (Rejuvenate): " .. formatWindup(data.T))
+		wuScriptQLabel:Set("Script Q: " .. string.format("%.2fs", Config.Skills.Q.duration))
+		wuScriptELabel:Set("Script E: " .. string.format("%.2fs", Config.Skills.E.duration))
+		if data.ok then
+			wuStatusLabel:Set("Status: Read from 1x1x1x1.Config")
+		else
+			wuStatusLabel:Set("Status: " .. tostring(data.err or "Failed"))
+		end
+	end)
+end
 
-manRight:Slider({
-	name = "X Snap Range (Survivor)",
-	min = 20,
-	max = 200,
-	float = 5,
-	default = Config.Skills.Manual.snapRange,
-	text = "[value] studs",
-	flag = "range_Manual",
-	callback = function(v)
-		Config.Skills.Manual.snapRange = v
-	end,
-})
+wuLeft.element("Button", "Refresh Game Values", nil, function()
+	refreshGameWindupLabels()
+end)
 
-local ConfigTab = Window:Tab("Configs")
+wuRight.element("Button", "Apply Game Q/E Wind-ups", nil, function()
+	refreshGameWindupLabels()
+	if not lastGameWindups or not lastGameWindups.ok then
+		return
+	end
+	if type(lastGameWindups.Q) == "number" then
+		Config.Skills.Q.duration = lastGameWindups.Q
+		pcall(function()
+			if SkillDurationSliders.Q and type(SkillDurationSliders.Q.set_value) == "function" then
+				SkillDurationSliders.Q:set_value({ Slider = math.floor(lastGameWindups.Q * 1000 + 0.5) })
+			end
+		end)
+	end
+	if type(lastGameWindups.E) == "number" then
+		Config.Skills.E.duration = lastGameWindups.E
+		pcall(function()
+			if SkillDurationSliders.E and type(SkillDurationSliders.E.set_value) == "function" then
+				SkillDurationSliders.E:set_value({ Slider = math.floor(lastGameWindups.E * 1000 + 0.5) })
+			end
+		end)
+	end
+	pcall(function()
+		wuScriptQLabel:Set("Script Q: " .. string.format("%.2fs", Config.Skills.Q.duration))
+		wuScriptELabel:Set("Script E: " .. string.format("%.2fs", Config.Skills.E.duration))
+		wuStatusLabel:Set("Status: Applied Q/E from game")
+	end)
+end)
 
-local cfgLeft = ConfigTab:Section({
-	name = "Config Manager",
-	side = "left",
-})
+refreshGameWindupLabels()
+
+local ConfigSection = MiscTab.new_section("Configs")
+local cfgLeft = ConfigSection.new_sector("Config Manager", "Left")
+local cfgRight = ConfigSection.new_sector("AutoConfig & Export", "Right")
+local cfgRemote = ConfigSection.new_sector("Remote Offset", "Left")
 
 local typedConfigName = ""
 local selectedConfigName = ""
 
-cfgLeft:Label("Config Name")
-local nameBox = cfgLeft:Box({
-	default = "",
-	placeholder = "Enter config name...",
-	flag = "cfg_name_box",
-	callback = function(text)
-		typedConfigName = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
-	end,
-})
-
-local cfgDropdown = cfgLeft:Dropdown({
-	name = "Saved Configs",
-	content = getSavedConfigs(),
-	flag = "cfg_selected_list",
-	callback = function(val)
-		selectedConfigName = tostring(val or "")
-	end,
-})
-
-pcall(function()
-	VoidUI:ConfigIgnore("cfg_name_box")
-	VoidUI:ConfigIgnore("cfg_selected_list")
+cfgLeft.element("TextBox", "Config Name", { default = "" }, function(v)
+	typedConfigName = tostring(v.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
 end)
+
+local cfgDropdown = cfgLeft.element("Dropdown", "Saved Configs", {
+	options = getSavedConfigs(),
+}, function(val)
+	local picked = tostring(val.Dropdown or "")
+	if picked == "None" then
+		selectedConfigName = ""
+	else
+		selectedConfigName = picked
+	end
+end)
+
+local autoLoadLabel = createDisplayButton(cfgRight, "AutoLoad: None")
+local statusLabel = createDisplayButton(cfgRight, "Status: Ready")
+
+local function syncUIFromConfig()
+	for k, toggleElem in pairs(UIControls.Toggles) do
+		if toggleElem and type(toggleElem.set_value) == "function" then
+			pcall(function()
+				toggleElem:set_value({ Toggle = Config[k] }, true)
+			end)
+		end
+	end
+	pcall(function()
+		if UIControls.Dropdowns.snapMode then
+			UIControls.Dropdowns.snapMode:set_value({ Dropdown = Config.snapMode }, true)
+		end
+		if UIControls.Dropdowns.spinMode then
+			UIControls.Dropdowns.spinMode:set_value({ Dropdown = Config.spinMode }, true)
+		end
+		if UIControls.Dropdowns.manualKey and typeof(Config.manualKey) == "EnumItem" then
+			UIControls.Dropdowns.manualKey:set_value({ Dropdown = Config.manualKey.Name }, true)
+		end
+	end)
+	for code, sliders in pairs(UIControls.Sliders) do
+		local skillCfg = Config.Skills[code]
+		if skillCfg then
+			if sliders.duration and skillCfg.duration then
+				pcall(function()
+					sliders.duration:set_value({ Slider = math.floor(skillCfg.duration * 1000 + 0.5) }, true)
+				end)
+			end
+			if sliders.delayMs and skillCfg.delayMs then
+				pcall(function()
+					sliders.delayMs:set_value({ Slider = math.floor(skillCfg.delayMs + 0.5) }, true)
+				end)
+			end
+			if sliders.speed and skillCfg.speed then
+				pcall(function()
+					sliders.speed:set_value({ Slider = math.floor(skillCfg.speed + 0.5) }, true)
+				end)
+			end
+			if sliders.snapHold and skillCfg.snapHold then
+				pcall(function()
+					sliders.snapHold:set_value({ Slider = math.floor(skillCfg.snapHold * 1000 + 0.5) }, true)
+				end)
+			end
+			if sliders.snapRange and skillCfg.snapRange then
+				pcall(function()
+					sliders.snapRange:set_value({ Slider = math.floor(skillCfg.snapRange + 0.5) }, true)
+				end)
+			end
+		end
+	end
+	pcall(function()
+		wuScriptQLabel:Set("Script Q: " .. string.format("%.2fs", Config.Skills.Q.duration))
+		wuScriptELabel:Set("Script E: " .. string.format("%.2fs", Config.Skills.E.duration))
+	end)
+end
 
 local function resolveTargetConfig()
 	if typedConfigName ~= "" then
@@ -867,136 +1186,175 @@ local function resolveTargetConfig()
 	return nil
 end
 
-local function refreshConfigList()
-	local list = getSavedConfigs()
-	pcall(function()
-		cfgDropdown:Refresh(list)
-	end)
-	return list
-end
-
-local cfgRight = ConfigTab:Section({
-	name = "AutoConfig Load",
-	side = "right",
-})
-
-local autoLoadLabel = cfgRight:Label("AutoLoad: None")
-local statusLabel = cfgRight:Label("Status: Ready")
-
 local function updateAutoLoadDisplay(name)
 	if name and #name > 0 then
-		pcall(function()
-			autoLoadLabel:Set("AutoLoad: " .. name)
-		end)
+		autoLoadLabel:Set("AutoLoad: " .. name)
 	else
-		pcall(function()
-			autoLoadLabel:Set("AutoLoad: None")
-		end)
+		autoLoadLabel:Set("AutoLoad: None")
 	end
 end
 
-cfgLeft:Button({
-	name = "Save Config",
-	callback = function()
-		local target = resolveTargetConfig()
-		if not target or #target < 2 then
-			pcall(function() statusLabel:Set("Status: Name >= 2 chars") end)
-			return
-		end
-		VoidUI:SaveConfig(target)
-		selectedConfigName = target
-		refreshConfigList()
-		pcall(function()
-			cfgDropdown:Set(target)
-			statusLabel:Set("Status: Saved " .. target)
-		end)
-	end,
-})
+cfgLeft.element("Button", "Save Config", nil, function()
+	local target = resolveTargetConfig()
+	if not target or #target < 2 then
+		statusLabel:Set("Status: Name >= 2 chars")
+		return
+	end
+	Window.save_cfg(target)
+	selectedConfigName = target
+	statusLabel:Set("Status: Saved " .. target)
+end)
 
-cfgLeft:Button({
-	name = "Load Config",
-	callback = function()
-		local target = resolveTargetConfig()
-		if not target then
-			pcall(function() statusLabel:Set("Status: Select a config") end)
-			return
-		end
-		VoidUI:LoadConfig(target)
-		pcall(function() statusLabel:Set("Status: Loaded " .. target) end)
-	end,
-})
+cfgLeft.element("Button", "Load Config", nil, function()
+	local target = resolveTargetConfig()
+	if not target then
+		statusLabel:Set("Status: Select a config")
+		return
+	end
+	local cfgFile = CONFIG_FOLDER .. target .. "." .. CONFIG_EXT
+	if isfile and not isfile(cfgFile) then
+		statusLabel:Set("Status: Config not found")
+		return
+	end
+	Window.load_cfg(target)
+	statusLabel:Set("Status: Loaded " .. target)
+end)
 
-cfgLeft:Button({
-	name = "Delete Config",
-	callback = function()
-		local target = resolveTargetConfig()
-		if not target then
-			pcall(function() statusLabel:Set("Status: Select a config") end)
-			return
-		end
-		VoidUI:DeleteConfig(target)
-		if getRememberedAutoLoad() == target then
-			setRememberedAutoLoad(nil)
-			updateAutoLoadDisplay(nil)
-		end
-		if selectedConfigName == target then
-			selectedConfigName = ""
-		end
-		refreshConfigList()
-		pcall(function() statusLabel:Set("Status: Deleted " .. target) end)
-	end,
-})
-
-cfgLeft:Button({
-	name = "Refresh List",
-	callback = function()
-		refreshConfigList()
-		pcall(function() statusLabel:Set("Status: Refreshed") end)
-	end,
-})
-
-cfgRight:Button({
-	name = "Set AutoLoad (Remember 1)",
-	callback = function()
-		local target = resolveTargetConfig()
-		if not target or #target < 2 then
-			pcall(function() statusLabel:Set("Status: Select/save config first") end)
-			return
-		end
-		local placeFile = string.format("%s//%s//%s.%s", CONFIG_FOLDER, tostring(game.PlaceId), target, CONFIG_EXT)
-		if isfile and not isfile(placeFile) then
-			VoidUI:SaveConfig(target)
-			refreshConfigList()
-		end
-		setRememberedAutoLoad(target)
-		updateAutoLoadDisplay(target)
-		pcall(function() statusLabel:Set("Status: AutoLoad -> " .. target) end)
-	end,
-})
-
-cfgRight:Button({
-	name = "Clear AutoLoad",
-	callback = function()
+cfgLeft.element("Button", "Delete Config", nil, function()
+	local target = resolveTargetConfig()
+	if not target then
+		statusLabel:Set("Status: Select a config")
+		return
+	end
+	local cfgFile = CONFIG_FOLDER .. target .. "." .. CONFIG_EXT
+	if isfile and isfile(cfgFile) and delfile then
+		pcall(delfile, cfgFile)
+	end
+	if getRememberedAutoLoad() == target then
 		setRememberedAutoLoad(nil)
 		updateAutoLoadDisplay(nil)
-		pcall(function() statusLabel:Set("Status: AutoLoad cleared") end)
-	end,
-})
+	end
+	if selectedConfigName == target then
+		selectedConfigName = ""
+	end
+	statusLabel:Set("Status: Deleted " .. target)
+end)
+
+cfgRight.element("Button", "Export Config File (.json)", nil, function()
+	local target = resolveTargetConfig() or "default"
+	if isfolder and makefolder then
+		if not isfolder(CONFIG_FOLDER) then
+			pcall(makefolder, CONFIG_FOLDER)
+		end
+		if not isfolder(EXPORT_FOLDER) then
+			pcall(makefolder, EXPORT_FOLDER)
+		end
+	end
+	local okEnc, json = pcall(function()
+		return HttpService:JSONEncode(serializeConfigTable())
+	end)
+	if not okEnc or type(json) ~= "string" then
+		statusLabel:Set("Status: Export encode failed")
+		return
+	end
+	local exportPath = EXPORT_FOLDER .. target .. ".json"
+	if writefile then
+		local okWrite = pcall(writefile, exportPath, json)
+		if not okWrite then
+			statusLabel:Set("Status: Write export failed")
+			return
+		end
+	end
+	if setclipboard then
+		pcall(setclipboard, json)
+	end
+	statusLabel:Set("Exported: exports/" .. target .. ".json")
+	print("[1x4utility] Exported config to:", exportPath)
+end)
+
+cfgRight.element("Button", "Import Config File (.json)", nil, function()
+	local target = resolveTargetConfig() or "default"
+	local exportPath = EXPORT_FOLDER .. target .. ".json"
+	if not isfile or not isfile(exportPath) or not readfile then
+		statusLabel:Set("Status: No exports/" .. target .. ".json")
+		return
+	end
+	local okRead, content = pcall(readfile, exportPath)
+	if not okRead or type(content) ~= "string" then
+		statusLabel:Set("Status: Read export failed")
+		return
+	end
+	local okDec, data = pcall(function()
+		return HttpService:JSONDecode(content)
+	end)
+	if not okDec or not applyImportedConfig(data) then
+		statusLabel:Set("Status: Invalid JSON config")
+		return
+	end
+	syncUIFromConfig()
+	statusLabel:Set("Imported: exports/" .. target .. ".json")
+end)
+
+cfgRight.element("Button", "Set AutoLoad (Remember 1)", nil, function()
+	local target = resolveTargetConfig()
+	if not target or #target < 2 then
+		statusLabel:Set("Status: Select/save config first")
+		return
+	end
+	local cfgFile = CONFIG_FOLDER .. target .. "." .. CONFIG_EXT
+	if isfile and not isfile(cfgFile) then
+		Window.save_cfg(target)
+	end
+	setRememberedAutoLoad(target)
+	updateAutoLoadDisplay(target)
+	statusLabel:Set("Status: AutoLoad -> " .. target)
+end)
+
+cfgRight.element("Button", "Clear AutoLoad", nil, function()
+	setRememberedAutoLoad(nil)
+	updateAutoLoadDisplay(nil)
+	statusLabel:Set("Status: AutoLoad cleared")
+end)
+
+cfgRemote.element("Button", "Load Default Offset (GitHub)", nil, function()
+	statusLabel:Set("Status: Fetching offset...")
+	local okGet, body = pcall(function()
+		return game:HttpGet(DEFAULT_OFFSET_URL)
+	end)
+	if not okGet or type(body) ~= "string" or #body == 0 then
+		statusLabel:Set("Status: Fetch offset failed")
+		return
+	end
+	local okDec, data = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if not okDec or not applyImportedConfig(data) then
+		statusLabel:Set("Status: Invalid offset JSON")
+		return
+	end
+	syncUIFromConfig()
+	statusLabel:Set("Loaded: defaultoffset.json")
+	print("[1x4utility] Loaded remote defaultoffset.json")
+end)
+
+if CrimGui then
+	applyBackgroundImage(CrimGui)
+end
 
 do
 	local remembered = getRememberedAutoLoad()
 	if remembered then
-		local placeFile = string.format("%s//%s//%s.%s", CONFIG_FOLDER, tostring(game.PlaceId), remembered, CONFIG_EXT)
-		if isfile and isfile(placeFile) then
+		local cfgFile = CONFIG_FOLDER .. remembered .. "." .. CONFIG_EXT
+		if isfile and isfile(cfgFile) then
 			pcall(function()
-				VoidUI:LoadConfig(remembered)
+				Window.load_cfg(remembered)
 			end)
 			selectedConfigName = remembered
 			pcall(function()
-				cfgDropdown:Set(remembered)
+				cfgDropdown:set_value({ Dropdown = remembered }, true)
 			end)
 			updateAutoLoadDisplay(remembered)
-			pcall(function() statusLabel:Set("Status: AutoLoaded " .. remembered) end)
+			statusLabel:Set("Status: AutoLoaded " .. remembered)
 			print("[1x4utility] AutoLoaded config:", remembered)
 		else
 			setRememberedAutoLoad(nil)
@@ -1115,10 +1473,11 @@ table.insert(Connections, UserInputService.InputBegan:Connect(function(input, gp
 	end
 
 	if input.KeyCode == Enum.KeyCode.RightShift then
-		if VoidUI and type(VoidUI.Close) == "function" then
-			pcall(function()
-				VoidUI:Close()
-			end)
+		if CrimGui then
+			CrimGui.Enabled = not CrimGui.Enabled
+			if CrimWindow then
+				CrimWindow.open = CrimGui.Enabled
+			end
 		end
 		return
 	end
@@ -1164,4 +1523,4 @@ table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
 	end
 end))
 
-print("[1x4utility] Void UI ready (Token #" .. myToken .. ", [RightShift] to toggle menu)")
+print("[1x4utility] Criminality Lib ready (Token #" .. myToken .. ", [RightShift] to toggle menu)")
