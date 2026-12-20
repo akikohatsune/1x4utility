@@ -1,3 +1,4 @@
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -14,27 +15,31 @@ if type(genv.__spin1x4Cleanup) == "function" then
 	pcall(genv.__spin1x4Cleanup)
 end
 
+local CONFIG_FOLDER = "1x4utility_VoidUI"
+local CONFIG_EXT = "cfg"
+local AUTOLOAD_FILE = CONFIG_FOLDER .. "/autoload.txt"
+
 local Config = {
 	enabled = true,
 	only1x4 = true,
 	onlySpinXDuringSkill = false,
 	autoStopManualSpin = true,
 	aimSnapOnEnd = true,
-	steerDuringSkill = true,
+	steerDuringQE = true,
 	autoSpinQ = false,
 	autoSpinE = false,
 	autoSpinR = false,
 	autoSpinT = false,
 	snapMode = "Shift Lock",
 	spinMode = "Smooth Spin",
-	spinSpeed = 55,
-	spinDurationQ = 1.35,
-	spinDurationE = 0.60,
-	spinDurationR = 1.00,
-	spinDurationT = 1.50,
-	snapHoldTime = 0.35,
-	snapRange = 100,
 	manualKey = Enum.KeyCode.X,
+	Skills = {
+		Q = { duration = 1.35, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+		E = { duration = 0.60, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+		R = { duration = 1.00, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+		T = { duration = 1.50, delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+		Manual = { delayMs = 0, speed = 55, snapHold = 0.35, snapRange = 100 },
+	},
 }
 
 local Connections = {}
@@ -42,12 +47,18 @@ local AnimConnections = {}
 local Unloaded = false
 local VoidUI = nil
 local manualSpinning = false
+local manualSpinStart = 0
 local manualSpinUntil = math.huge
+local manualUsingSkill = false
 local lastSkillAt = -100
-local lastSkillDuration = Config.spinDurationQ
+local lastSkillCode = "Q"
+local lastSkillDuration = Config.Skills.Q.duration
+local pendingReleases = {}
+local autoSpinStart = 0
 local autoSpinUntil = 0
 local snapHoldUntil = 0
 local wasSpinning = false
+local wasSteering = false
 local currentAngle = 0
 
 local SkillAnimMap = {
@@ -108,9 +119,13 @@ local function cleanup()
 	end
 	Unloaded = true
 	manualSpinning = false
+	manualSpinStart = 0
 	manualSpinUntil = math.huge
+	manualUsingSkill = false
+	autoSpinStart = 0
 	autoSpinUntil = 0
 	snapHoldUntil = 0
+	table.clear(pendingReleases)
 
 	local char = LocalPlayer and LocalPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -169,37 +184,79 @@ local function isPlaying1x4()
 	return killerVal ~= nil and tostring(killerVal.Value) == "1x1x1x1"
 end
 
-local function getSkillInfoByCode(skillCode)
+local function isAutoSpinEnabled(skillCode)
 	if skillCode == "Q" then
-		return Config.spinDurationQ, Config.autoSpinQ
+		return Config.autoSpinQ
 	elseif skillCode == "E" then
-		return Config.spinDurationE, Config.autoSpinE
+		return Config.autoSpinE
 	elseif skillCode == "R" then
-		return Config.spinDurationR, Config.autoSpinR
+		return Config.autoSpinR
 	elseif skillCode == "T" then
-		return Config.spinDurationT, Config.autoSpinT
+		return Config.autoSpinT
 	end
-	return nil, false
+	return false
+end
+
+local function getActiveProfile(now)
+	if (now - lastSkillAt) <= (lastSkillDuration + 0.8) then
+		return Config.Skills[lastSkillCode] or Config.Skills.Manual
+	end
+	if manualSpinning and not manualUsingSkill then
+		return Config.Skills.Manual
+	end
+	return Config.Skills[lastSkillCode] or Config.Skills.Manual
+end
+
+local function getActiveReleaseWindow(now)
+	for i = #pendingReleases, 1, -1 do
+		local w = pendingReleases[i]
+		if now > w.stop then
+			table.remove(pendingReleases, i)
+		elseif now >= w.start then
+			return w
+		end
+	end
+	return nil
 end
 
 local function onActualSkillCast(skillCode)
 	if not Config.enabled or not isPlaying1x4() then
 		return
 	end
-	local dur, autoSkill = getSkillInfoByCode(skillCode)
-	if not dur then
+	local skillCfg = Config.Skills[skillCode]
+	if not skillCfg then
 		return
 	end
 
 	local now = os.clock()
+	local dur = skillCfg.duration
+	local delaySec = (skillCfg.delayMs or 0) / 1000
 	lastSkillAt = now
+	lastSkillCode = skillCode
 	lastSkillDuration = dur
 
-	if manualSpinning and Config.autoStopManualSpin then
-		manualSpinUntil = now + dur
+	if skillCode == "Q" or skillCode == "E" then
+		table.insert(pendingReleases, {
+			start = now + dur,
+			stop = now + dur + skillCfg.snapHold,
+			range = skillCfg.snapRange,
+		})
 	end
-	if autoSkill then
+
+	if manualSpinning then
+		manualUsingSkill = true
+		manualSpinStart = math.max(manualSpinStart, now + delaySec)
+		if Config.autoStopManualSpin then
+			manualSpinUntil = now + dur
+		end
+	end
+
+	if isAutoSpinEnabled(skillCode) then
+		autoSpinStart = now + delaySec
 		autoSpinUntil = now + dur
+	else
+		autoSpinStart = 0
+		autoSpinUntil = 0
 	end
 end
 
@@ -210,6 +267,7 @@ local function attachAnimatorWatcher(char)
 		end)
 	end
 	table.clear(AnimConnections)
+	table.clear(pendingReleases)
 
 	if not char or isSuperseded() then
 		return
@@ -327,7 +385,7 @@ local function snapToMouse(hrp)
 	snapToCamera(hrp)
 end
 
-local function snapToTarget(hrp)
+local function snapToTarget(hrp, rangeOverride)
 	if Config.snapMode == "Shift Lock" or Config.snapMode == "Camera Direction" then
 		snapToCamera(hrp)
 	elseif Config.snapMode == "Auto (Shift Lock / Mouse)" then
@@ -339,7 +397,8 @@ local function snapToTarget(hrp)
 	elseif Config.snapMode == "Mouse Direction" then
 		snapToMouse(hrp)
 	elseif Config.snapMode == "Nearest Survivor" then
-		local targetRoot = getNearestSurvivor(hrp.Position, Config.snapRange)
+		local range = rangeOverride or Config.Skills.Manual.snapRange
+		local targetRoot = getNearestSurvivor(hrp.Position, range)
 		if targetRoot then
 			local lookPos = Vector3.new(targetRoot.Position.X, hrp.Position.Y, targetRoot.Position.Z)
 			if (lookPos - hrp.Position).Magnitude > 0.1 then
@@ -357,10 +416,61 @@ local function isSteeringActive(now)
 	if Config.aimSnapOnEnd and now < snapHoldUntil then
 		return true
 	end
-	if Config.steerDuringSkill and (now - lastSkillAt) <= (lastSkillDuration + Config.snapHoldTime) then
-		return true
+	if Config.steerDuringQE and (lastSkillCode == "Q" or lastSkillCode == "E") then
+		local skillCfg = Config.Skills[lastSkillCode]
+		local hold = skillCfg and skillCfg.snapHold or 0.35
+		if (now - lastSkillAt) <= (lastSkillDuration + hold) then
+			return true
+		end
 	end
 	return false
+end
+
+local function getSavedConfigs()
+	local list = {}
+	local placeFolder = string.format("%s//%s", CONFIG_FOLDER, tostring(game.PlaceId))
+	if isfolder and isfolder(placeFolder) and listfiles then
+		local okFiles, files = pcall(listfiles, placeFolder)
+		if okFiles and type(files) == "table" then
+			local pattern = "%." .. CONFIG_EXT .. "$"
+			for _, path in ipairs(files) do
+				local fname = tostring(path):match("([^/\\]+)$")
+				if fname and fname:match(pattern) then
+					table.insert(list, (fname:gsub(pattern, "")))
+				end
+			end
+		end
+	end
+	table.sort(list)
+	return list
+end
+
+local function getRememberedAutoLoad()
+	if isfile and isfile(AUTOLOAD_FILE) and readfile then
+		local okRead, content = pcall(readfile, AUTOLOAD_FILE)
+		if okRead and type(content) == "string" then
+			local trimmed = content:match("^%s*(.-)%s*$")
+			if trimmed and #trimmed > 0 then
+				return trimmed
+			end
+		end
+	end
+	return nil
+end
+
+local function setRememberedAutoLoad(name)
+	if isfolder and makefolder and not isfolder(CONFIG_FOLDER) then
+		pcall(makefolder, CONFIG_FOLDER)
+	end
+	if name and #name > 0 then
+		if writefile then
+			pcall(writefile, AUTOLOAD_FILE, name)
+		end
+	else
+		if isfile and isfile(AUTOLOAD_FILE) and delfile then
+			pcall(delfile, AUTOLOAD_FILE)
+		end
+	end
 end
 
 local ok, lib = pcall(function()
@@ -381,11 +491,11 @@ VoidUI = lib
 
 local Window = VoidUI:Load({
 	name = "1x4utility",
-	sizex = 520,
+	sizex = 540,
 	sizey = 440,
 	theme = "Default",
-	folder = "1x4utility_VoidUI",
-	extension = "cfg",
+	folder = CONFIG_FOLDER,
+	extension = CONFIG_EXT,
 })
 
 pcall(function()
@@ -410,9 +520,12 @@ SpinCtrl:Toggle({
 		Config.enabled = v
 		if not v then
 			manualSpinning = false
+			manualSpinStart = 0
 			manualSpinUntil = math.huge
+			autoSpinStart = 0
 			autoSpinUntil = 0
 			snapHoldUntil = 0
+			table.clear(pendingReleases)
 		end
 	end,
 })
@@ -425,9 +538,21 @@ SpinCtrl:Toggle({
 		Config.only1x4 = v
 		if v and not isPlaying1x4() then
 			manualSpinning = false
+			manualSpinStart = 0
+			autoSpinStart = 0
 			autoSpinUntil = 0
 			snapHoldUntil = 0
+			table.clear(pendingReleases)
 		end
+	end,
+})
+
+SpinCtrl:Toggle({
+	name = "Q/E Follow Shift Lock",
+	default = Config.steerDuringQE,
+	flag = "spinSteerQE",
+	callback = function(v)
+		Config.steerDuringQE = v
 	end,
 })
 
@@ -446,15 +571,6 @@ SpinCtrl:Toggle({
 	flag = "spinAutoStopX",
 	callback = function(v)
 		Config.autoStopManualSpin = v
-	end,
-})
-
-SpinCtrl:Toggle({
-	name = "Steer Aim During Q/E/R/T",
-	default = Config.steerDuringSkill,
-	flag = "spinSteerSkill",
-	callback = function(v)
-		Config.steerDuringSkill = v
 	end,
 })
 
@@ -558,108 +674,338 @@ AutoSkill:Button({
 	end,
 })
 
-local TuningTab = Window:Tab("Settings")
+local function buildSkillTab(tabTitle, skillCode, fullName)
+	local cfg = Config.Skills[skillCode]
+	local tab = Window:Tab(tabTitle)
 
-local SkillTimes = TuningTab:Section({
-	name = "Skill Wind-up Durations",
+	local left = tab:Section({
+		name = fullName .. " Timing",
+		side = "left",
+	})
+
+	left:Slider({
+		name = skillCode .. " Wind-up Duration",
+		min = 0.2,
+		max = 2.5,
+		float = 0.05,
+		default = cfg.duration,
+		text = "[value]s",
+		flag = "dur_" .. skillCode,
+		callback = function(v)
+			cfg.duration = v
+		end,
+	})
+
+	left:Slider({
+		name = skillCode .. " Start Delay",
+		min = 0,
+		max = 1500,
+		float = 10,
+		default = cfg.delayMs,
+		text = "[value] ms",
+		flag = "delay_" .. skillCode,
+		callback = function(v)
+			cfg.delayMs = v
+		end,
+	})
+
+	local right = tab:Section({
+		name = fullName .. " Speed & Snap",
+		side = "right",
+	})
+
+	right:Slider({
+		name = skillCode .. " Spin Speed",
+		min = 1,
+		max = 120,
+		float = 1,
+		default = cfg.speed,
+		text = "[value] deg",
+		flag = "speed_" .. skillCode,
+		callback = function(v)
+			cfg.speed = v
+		end,
+	})
+
+	right:Slider({
+		name = skillCode .. " Snap Hold Duration",
+		min = 0.05,
+		max = 0.8,
+		float = 0.05,
+		default = cfg.snapHold,
+		text = "[value]s",
+		flag = "hold_" .. skillCode,
+		callback = function(v)
+			cfg.snapHold = v
+		end,
+	})
+
+	right:Slider({
+		name = skillCode .. " Snap Range (Survivor)",
+		min = 20,
+		max = 200,
+		float = 5,
+		default = cfg.snapRange,
+		text = "[value] studs",
+		flag = "range_" .. skillCode,
+		callback = function(v)
+			cfg.snapRange = v
+		end,
+	})
+end
+
+buildSkillTab("Q", "Q", "Mass Infection")
+buildSkillTab("E", "E", "Entanglement")
+buildSkillTab("R", "R", "Unstable Eye")
+buildSkillTab("T", "T", "Rejuvenate")
+
+local ManualTab = Window:Tab("Manual X")
+
+local manLeft = ManualTab:Section({
+	name = "Manual Spin Timing",
 	side = "left",
 })
 
-SkillTimes:Slider({
-	name = "Q Duration (Mass Inf.)",
-	min = 0.2,
-	max = 2.5,
-	float = 0.05,
-	default = Config.spinDurationQ,
-	text = "[value]s",
-	flag = "spinDurationQ",
+manLeft:Slider({
+	name = "X Start Delay (No Skill)",
+	min = 0,
+	max = 1000,
+	float = 10,
+	default = Config.Skills.Manual.delayMs,
+	text = "[value] ms",
+	flag = "delay_Manual",
 	callback = function(v)
-		Config.spinDurationQ = v
+		Config.Skills.Manual.delayMs = v
 	end,
 })
 
-SkillTimes:Slider({
-	name = "E Duration (Entangle)",
-	min = 0.2,
-	max = 2.5,
-	float = 0.05,
-	default = Config.spinDurationE,
-	text = "[value]s",
-	flag = "spinDurationE",
-	callback = function(v)
-		Config.spinDurationE = v
-	end,
-})
-
-SkillTimes:Slider({
-	name = "R Duration (Unstable Eye)",
-	min = 0.2,
-	max = 2.5,
-	float = 0.05,
-	default = Config.spinDurationR,
-	text = "[value]s",
-	flag = "spinDurationR",
-	callback = function(v)
-		Config.spinDurationR = v
-	end,
-})
-
-SkillTimes:Slider({
-	name = "T Duration (Rejuvenate)",
-	min = 0.2,
-	max = 2.5,
-	float = 0.05,
-	default = Config.spinDurationT,
-	text = "[value]s",
-	flag = "spinDurationT",
-	callback = function(v)
-		Config.spinDurationT = v
-	end,
-})
-
-local SpinTuning = TuningTab:Section({
-	name = "Speed & Aim Snap",
+local manRight = ManualTab:Section({
+	name = "Manual X Speed & Snap",
 	side = "right",
 })
 
-SpinTuning:Slider({
-	name = "Spin Speed",
+manRight:Slider({
+	name = "X Spin Speed",
 	min = 1,
 	max = 120,
 	float = 1,
-	default = Config.spinSpeed,
+	default = Config.Skills.Manual.speed,
 	text = "[value] deg",
-	flag = "spinSpeed",
+	flag = "speed_Manual",
 	callback = function(v)
-		Config.spinSpeed = v
+		Config.Skills.Manual.speed = v
 	end,
 })
 
-SpinTuning:Slider({
-	name = "Snap Hold Duration",
+manRight:Slider({
+	name = "X Snap Hold Duration",
 	min = 0.05,
 	max = 0.8,
 	float = 0.05,
-	default = Config.snapHoldTime,
+	default = Config.Skills.Manual.snapHold,
 	text = "[value]s",
-	flag = "spinSnapHold",
+	flag = "hold_Manual",
 	callback = function(v)
-		Config.snapHoldTime = v
+		Config.Skills.Manual.snapHold = v
 	end,
 })
 
-SpinTuning:Slider({
-	name = "Snap Range (Survivor)",
+manRight:Slider({
+	name = "X Snap Range (Survivor)",
 	min = 20,
 	max = 200,
 	float = 5,
-	default = Config.snapRange,
+	default = Config.Skills.Manual.snapRange,
 	text = "[value] studs",
-	flag = "spinSnapRange",
+	flag = "range_Manual",
 	callback = function(v)
-		Config.snapRange = v
+		Config.Skills.Manual.snapRange = v
 	end,
 })
+
+local ConfigTab = Window:Tab("Configs")
+
+local cfgLeft = ConfigTab:Section({
+	name = "Config Manager",
+	side = "left",
+})
+
+local typedConfigName = ""
+local selectedConfigName = ""
+
+cfgLeft:Label("Config Name")
+local nameBox = cfgLeft:Box({
+	default = "",
+	placeholder = "Enter config name...",
+	flag = "cfg_name_box",
+	callback = function(text)
+		typedConfigName = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	end,
+})
+
+local cfgDropdown = cfgLeft:Dropdown({
+	name = "Saved Configs",
+	content = getSavedConfigs(),
+	flag = "cfg_selected_list",
+	callback = function(val)
+		selectedConfigName = tostring(val or "")
+	end,
+})
+
+pcall(function()
+	VoidUI:ConfigIgnore("cfg_name_box")
+	VoidUI:ConfigIgnore("cfg_selected_list")
+end)
+
+local function resolveTargetConfig()
+	if typedConfigName ~= "" then
+		return (typedConfigName:gsub("%s+", "_"))
+	end
+	if selectedConfigName ~= "" then
+		return selectedConfigName
+	end
+	return nil
+end
+
+local function refreshConfigList()
+	local list = getSavedConfigs()
+	pcall(function()
+		cfgDropdown:Refresh(list)
+	end)
+	return list
+end
+
+local cfgRight = ConfigTab:Section({
+	name = "AutoConfig Load",
+	side = "right",
+})
+
+local autoLoadLabel = cfgRight:Label("AutoLoad: None")
+local statusLabel = cfgRight:Label("Status: Ready")
+
+local function updateAutoLoadDisplay(name)
+	if name and #name > 0 then
+		pcall(function()
+			autoLoadLabel:Set("AutoLoad: " .. name)
+		end)
+	else
+		pcall(function()
+			autoLoadLabel:Set("AutoLoad: None")
+		end)
+	end
+end
+
+cfgLeft:Button({
+	name = "Save Config",
+	callback = function()
+		local target = resolveTargetConfig()
+		if not target or #target < 2 then
+			pcall(function() statusLabel:Set("Status: Name >= 2 chars") end)
+			return
+		end
+		VoidUI:SaveConfig(target)
+		selectedConfigName = target
+		refreshConfigList()
+		pcall(function()
+			cfgDropdown:Set(target)
+			statusLabel:Set("Status: Saved " .. target)
+		end)
+	end,
+})
+
+cfgLeft:Button({
+	name = "Load Config",
+	callback = function()
+		local target = resolveTargetConfig()
+		if not target then
+			pcall(function() statusLabel:Set("Status: Select a config") end)
+			return
+		end
+		VoidUI:LoadConfig(target)
+		pcall(function() statusLabel:Set("Status: Loaded " .. target) end)
+	end,
+})
+
+cfgLeft:Button({
+	name = "Delete Config",
+	callback = function()
+		local target = resolveTargetConfig()
+		if not target then
+			pcall(function() statusLabel:Set("Status: Select a config") end)
+			return
+		end
+		VoidUI:DeleteConfig(target)
+		if getRememberedAutoLoad() == target then
+			setRememberedAutoLoad(nil)
+			updateAutoLoadDisplay(nil)
+		end
+		if selectedConfigName == target then
+			selectedConfigName = ""
+		end
+		refreshConfigList()
+		pcall(function() statusLabel:Set("Status: Deleted " .. target) end)
+	end,
+})
+
+cfgLeft:Button({
+	name = "Refresh List",
+	callback = function()
+		refreshConfigList()
+		pcall(function() statusLabel:Set("Status: Refreshed") end)
+	end,
+})
+
+cfgRight:Button({
+	name = "Set AutoLoad (Remember 1)",
+	callback = function()
+		local target = resolveTargetConfig()
+		if not target or #target < 2 then
+			pcall(function() statusLabel:Set("Status: Select/save config first") end)
+			return
+		end
+		local placeFile = string.format("%s//%s//%s.%s", CONFIG_FOLDER, tostring(game.PlaceId), target, CONFIG_EXT)
+		if isfile and not isfile(placeFile) then
+			VoidUI:SaveConfig(target)
+			refreshConfigList()
+		end
+		setRememberedAutoLoad(target)
+		updateAutoLoadDisplay(target)
+		pcall(function() statusLabel:Set("Status: AutoLoad -> " .. target) end)
+	end,
+})
+
+cfgRight:Button({
+	name = "Clear AutoLoad",
+	callback = function()
+		setRememberedAutoLoad(nil)
+		updateAutoLoadDisplay(nil)
+		pcall(function() statusLabel:Set("Status: AutoLoad cleared") end)
+	end,
+})
+
+do
+	local remembered = getRememberedAutoLoad()
+	if remembered then
+		local placeFile = string.format("%s//%s//%s.%s", CONFIG_FOLDER, tostring(game.PlaceId), remembered, CONFIG_EXT)
+		if isfile and isfile(placeFile) then
+			pcall(function()
+				VoidUI:LoadConfig(remembered)
+			end)
+			selectedConfigName = remembered
+			pcall(function()
+				cfgDropdown:Set(remembered)
+			end)
+			updateAutoLoadDisplay(remembered)
+			pcall(function() statusLabel:Set("Status: AutoLoaded " .. remembered) end)
+			print("[1x4utility] AutoLoaded config:", remembered)
+		else
+			setRememberedAutoLoad(nil)
+			updateAutoLoadDisplay(nil)
+		end
+	else
+		updateAutoLoadDisplay(nil)
+	end
+end
 
 if LocalPlayer.Character then
 	attachAnimatorWatcher(LocalPlayer.Character)
@@ -676,8 +1022,9 @@ table.insert(Connections, RunService.RenderStepped:Connect(function(dt)
 
 	local hrp, hum = getRootAndHum()
 	if not hrp or not hum or hum.Health <= 0 or not isPlaying1x4() then
-		if wasSpinning then
+		if wasSpinning or wasSteering then
 			wasSpinning = false
+			wasSteering = false
 			if hum then
 				hum.AutoRotate = true
 			end
@@ -687,34 +1034,55 @@ table.insert(Connections, RunService.RenderStepped:Connect(function(dt)
 	end
 
 	local now = os.clock()
+
+	local relWin = Config.enabled and Config.aimSnapOnEnd and getActiveReleaseWindow(now)
+	if relWin then
+		wasSpinning = false
+		wasSteering = true
+		hum.AutoRotate = false
+		snapToTarget(hrp, relWin.range)
+		return
+	end
+
+	local profile = getActiveProfile(now)
 	local spinAllowed = Config.enabled and Config.spinMode ~= "No Spin"
 	local skillActive = (now - lastSkillAt) <= lastSkillDuration
 	local manualAllowed = manualSpinning and (not Config.onlySpinXDuringSkill or skillActive)
-	local manualActive = manualAllowed and (not Config.autoStopManualSpin or now < manualSpinUntil)
-	local shouldSpin = spinAllowed and (manualActive or (now < autoSpinUntil))
+	local manualActive = manualAllowed and (now >= manualSpinStart) and (not Config.autoStopManualSpin or now < manualSpinUntil)
+	local autoActive = (now >= autoSpinStart) and (now < autoSpinUntil)
+	local shouldSpin = spinAllowed and (manualActive or autoActive)
 
 	if shouldSpin then
 		wasSpinning = true
+		wasSteering = false
 		snapHoldUntil = 0
 		hum.AutoRotate = false
 
 		if Config.spinMode == "Random Jitter" then
 			currentAngle = math.random() * 360
 		else
-			currentAngle = (currentAngle + Config.spinSpeed * (dt * 60)) % 360
+			currentAngle = (currentAngle + profile.speed * (dt * 60)) % 360
 		end
 
 		local pos = hrp.Position
 		hrp.CFrame = CFrame.new(pos) * CFrame.Angles(0, math.rad(currentAngle), 0)
 	elseif wasSpinning then
 		wasSpinning = false
-		hum.AutoRotate = true
 		if Config.aimSnapOnEnd then
-			snapHoldUntil = now + Config.snapHoldTime
-			snapToTarget(hrp)
+			snapHoldUntil = now + profile.snapHold
+			wasSteering = true
+			hum.AutoRotate = false
+			snapToTarget(hrp, profile.snapRange)
+		else
+			hum.AutoRotate = true
 		end
 	elseif Config.enabled and isSteeringActive(now) then
-		snapToTarget(hrp)
+		wasSteering = true
+		hum.AutoRotate = false
+		snapToTarget(hrp, profile.snapRange)
+	elseif wasSteering then
+		wasSteering = false
+		hum.AutoRotate = true
 	end
 end))
 
@@ -727,11 +1095,16 @@ table.insert(Connections, RunService.Heartbeat:Connect(function()
 		return
 	end
 	local now = os.clock()
-	if not wasSpinning and isSteeringActive(now) then
-		local hrp, hum = getRootAndHum()
-		if hrp and hum and hum.Health > 0 then
-			snapToTarget(hrp)
-		end
+	local hrp, hum = getRootAndHum()
+	if not hrp or not hum or hum.Health <= 0 then
+		return
+	end
+	local relWin = Config.aimSnapOnEnd and getActiveReleaseWindow(now)
+	if relWin then
+		snapToTarget(hrp, relWin.range)
+	elseif not wasSpinning and isSteeringActive(now) then
+		local profile = getActiveProfile(now)
+		snapToTarget(hrp, profile.snapRange)
 	end
 end))
 
@@ -761,9 +1134,18 @@ table.insert(Connections, UserInputService.InputBegan:Connect(function(input, gp
 			return
 		end
 		manualSpinning = true
-		if Config.autoStopManualSpin and skillActive then
-			manualSpinUntil = lastSkillAt + lastSkillDuration
+		manualUsingSkill = skillActive
+		if skillActive then
+			local skillCfg = Config.Skills[lastSkillCode]
+			local delayMs = skillCfg and skillCfg.delayMs or 0
+			manualSpinStart = lastSkillAt + (delayMs / 1000)
+			if Config.autoStopManualSpin then
+				manualSpinUntil = lastSkillAt + lastSkillDuration
+			else
+				manualSpinUntil = math.huge
+			end
 		else
+			manualSpinStart = now + ((Config.Skills.Manual.delayMs or 0) / 1000)
 			manualSpinUntil = math.huge
 		end
 	end
@@ -776,6 +1158,8 @@ table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
 	end
 	if input.KeyCode == Config.manualKey then
 		manualSpinning = false
+		manualUsingSkill = false
+		manualSpinStart = 0
 		manualSpinUntil = math.huge
 	end
 end))
